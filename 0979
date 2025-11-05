@@ -1,0 +1,313 @@
+-- LocalScript: CinematicCameraIntro.lua
+-- Place in StarterPlayerScripts
+-- Requires: optionally a Sound that's Playing in SoundService, otherwise this script will create and play a fallback Sound.
+-- Optionally place a Model/Part named "IntroLogo" in Workspace. If absent, script creates a simple Part as logo.
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local SoundService = game:GetService("SoundService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+if not player then return end
+
+-- ======= Config =======
+local INTRO_DURATION = 12             -- tổng thời lượng intro (giây)
+local PLAYER_NAME_DISPLAY_DELAY = 0.6 -- delay giữa tên mỗi người
+local BEAT_SENSITIVITY = 200         -- điều chỉnh để tính scale từ PlaybackLoudness
+local CAMERA_ORBIT_RADIUS = 18       -- khoảng cách camera tới logo (studs)
+local CAMERA_HEIGHT = 6              -- chiều cao camera so với logo center
+local CAMERA_SMOOTH = 0.18           -- smoothing khi áp CFrame mỗi frame
+local FALLBACK_SOUND_ID = "rbxassetid://1843523509" -- thay nếu muốn âm thanh mặc định
+
+-- ======= Utility & State =======
+local cam = Workspace.CurrentCamera
+if not cam then
+	warn("Không tìm thấy camera")
+	return
+end
+
+local originalCameraType = cam.CameraType
+local originalCameraCFrame = cam.CFrame
+
+local gui -- will be created
+local running = true
+local connections = {}
+local tweens = {}
+
+-- ======= Setup Logo (3D object in Workspace) =======
+local logoModel = Workspace:FindFirstChild("IntroLogo")
+if not logoModel then
+	-- create a simple logo part (non-collidable) if none provided
+	logoModel = Instance.new("Part")
+	logoModel.Name = "IntroLogo"
+	logoModel.Size = Vector3.new(6, 6, 1)
+	logoModel.Anchored = true
+	logoModel.CanCollide = false
+	logoModel.Position = Workspace.LiveSpawnLocation and (Workspace.LiveSpawnLocation.Position + Vector3.new(0, 3, 0))
+		or Vector3.new(0, 5, 0)
+	logoModel.Parent = Workspace
+
+	-- add a SurfaceGui with ImageLabel so it's pretty in-game (optional)
+	local surf = Instance.new("SurfaceGui", logoModel)
+	surf.Face = Enum.NormalId.Front
+	surf.Adornee = logoModel
+	local img = Instance.new("ImageLabel", surf)
+	img.Size = UDim2.new(1,0,1,0)
+	img.BackgroundTransparency = 1
+	img.Image = "rbxassetid://137370438" -- replace with logo image id if you want
+end
+
+local logoCFrame = logoModel:GetModelCFrame and logoModel:GetModelCFrame() or logoModel.CFrame
+local logoPosition = logoModel.Position
+
+-- Create a light/glow attachment for reactive visual
+local glow = logoModel:FindFirstChild("IntroGlow")
+if not glow then
+	local glowPart = Instance.new("Part")
+	glowPart.Name = "IntroGlow"
+	glowPart.Size = Vector3.new(1,1,1)
+	glowPart.Transparency = 1
+	glowPart.Anchored = true
+	glowPart.CanCollide = false
+	glowPart.CFrame = CFrame.new(logoPosition)
+	glowPart.Parent = Workspace
+	glow = glowPart
+end
+
+-- ======= Sound: try to find a playing sound first =======
+local musicSound
+for _, s in ipairs(SoundService:GetDescendants()) do
+	if s:IsA("Sound") and s.Playing then
+		musicSound = s
+		break
+	end
+end
+if not musicSound then
+	-- fallback: create a local sound under SoundService
+	musicSound = Instance.new("Sound")
+	musicSound.Name = "IntroFallbackSound"
+	musicSound.SoundId = FALLBACK_SOUND_ID
+	musicSound.Volume = 0.8
+	musicSound.Looped = false
+	musicSound.Parent = SoundService
+	-- Play it
+	pcall(function() musicSound:Play() end)
+end
+
+-- ======= GUI Setup =======
+local function createGUI()
+	gui = Instance.new("ScreenGui")
+	gui.Name = "CinematicIntroGUI"
+	gui.ResetOnSpawn = false
+	gui.Parent = player:WaitForChild("PlayerGui")
+
+	-- Title label (typewriter)
+	local title = Instance.new("TextLabel")
+	title.Name = "Title"
+	title.Size = UDim2.new(0.8,0,0.12,0)
+	title.Position = UDim2.new(0.1,0,0.12,0)
+	title.BackgroundTransparency = 1
+	title.TextColor3 = Color3.new(1,1,1)
+	title.Font = Enum.Font.GothamSemibold
+	title.TextScaled = true
+	title.Text = ""
+	title.Parent = gui
+
+	-- Skip button
+	local skip = Instance.new("TextButton")
+	skip.Name = "Skip"
+	skip.Size = UDim2.new(0.12,0,0.06,0)
+	skip.Position = UDim2.new(0.88,0,0.92,0)
+	skip.Text = "Skip"
+	skip.TextScaled = true
+	skip.BackgroundTransparency = 0.25
+	skip.BackgroundColor3 = Color3.fromRGB(30,30,30)
+	skip.TextColor3 = Color3.new(1,1,1)
+	skip.Parent = gui
+
+	-- Player name label (reused)
+	local playerName = Instance.new("TextLabel")
+	playerName.Name = "PlayerName"
+	playerName.Size = UDim2.new(0.8,0,0.06,0)
+	playerName.Position = UDim2.new(0.1,0,0.78,0)
+	playerName.BackgroundTransparency = 1
+	playerName.TextColor3 = Color3.new(1,1,1)
+	playerName.Font = Enum.Font.Gotham
+	playerName.TextScaled = true
+	playerName.Text = ""
+	playerName.Parent = gui
+
+	return {Title = title, Skip = skip, PlayerName = playerName}
+end
+
+local ui = createGUI()
+
+-- Typewriter helper
+local function typewriter(label, text, interval)
+	label.Text = ""
+	for i = 1, #text do
+		label.Text = string.sub(text, 1, i)
+		task.wait(interval)
+	end
+end
+
+-- Show players names one by one (non-blocking)
+local function showPlayerNames()
+	spawn(function()
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if not running then return end
+			typewriter(ui.PlayerName, ">>  " .. pl.Name, 0.04)
+			task.wait(PLAYER_NAME_DISPLAY_DELAY)
+			-- fade out text
+			pcall(function()
+				local tween = TweenService:Create(ui.PlayerName, TweenInfo.new(0.5), {TextTransparency = 1})
+				tween:Play()
+				task.wait(0.55)
+				ui.PlayerName.TextTransparency = 0
+				ui.PlayerName.Text = ""
+			end)
+		end
+	end)
+end
+
+-- Connect skip
+connections.skipConn = ui.Skip.MouseButton1Click:Connect(function()
+	if running then
+		running = false
+	end
+end)
+
+-- ======= Camera Path & Beat-synced Animations =======
+
+-- Helper: compute camera CFrame for an angle around logo
+local function cameraCFrameAtAngle(angleDeg, radius, height)
+	local rad = math.rad(angleDeg)
+	local offset = Vector3.new(math.cos(rad)*radius, height, math.sin(rad)*radius)
+	local camPos = logoPosition + offset
+	local lookAt = logoPosition
+	return CFrame.new(camPos, lookAt)
+end
+
+-- Start cinematic
+local startTick = tick()
+local elapsed = 0
+local angle = 0
+
+-- Prepare camera: make it scriptable and start at a good position
+cam.CameraType = Enum.CameraType.Scriptable
+local initialCFrame = cameraCFrameAtAngle(0, CAMERA_ORBIT_RADIUS, CAMERA_HEIGHT)
+cam.CFrame = initialCFrame
+
+-- Title text appear
+spawn(function()
+	typewriter(ui.Title, "Welcome to the Game", 0.04)
+end)
+
+-- Start showing player names
+showPlayerNames()
+
+-- Reactive loop
+local heartbeatConn
+heartbeatConn = RunService.RenderStepped:Connect(function(dt)
+	if not running then return end
+	elapsed = tick() - startTick
+
+	-- compute normalized progress 0..1
+	local progress = math.clamp(elapsed / INTRO_DURATION, 0, 1)
+
+	-- angle progression (orbit + slight easing)
+	angle = angle + (60 * dt) -- deg/sec baseline
+	local orbitRadius = CAMERA_ORBIT_RADIUS * (1 + 0.08 * math.sin(elapsed*1.6)) -- little breathing
+
+	-- Beat reactive factor from PlaybackLoudness
+	local loudness = 0
+	pcall(function() loudness = musicSound.PlaybackLoudness end)
+	local beatFactor = 1 + math.clamp(loudness / BEAT_SENSITIVITY, 0, 0.55) -- scale up to +55%
+
+	-- compute desired camera CFrame (orbiting, sometimes zoom in on peaks)
+	local angleOffset = angle + (math.sin(elapsed*0.9)*10)
+	local desiredCFrame = cameraCFrameAtAngle(angleOffset, orbitRadius / beatFactor, CAMERA_HEIGHT * (1 + 0.12*(beatFactor-1)))
+
+	-- Smoothly interpolate camera CFrame
+	cam.CFrame = cam.CFrame:Lerp(desiredCFrame, math.clamp(CAMERA_SMOOTH + (dt*2), 0, 1))
+
+	-- Visual reactive: pulse logo size & glow using tween-like smoothing
+	local baseScale = 1 + 0.06 * math.sin(elapsed*2)
+	local loudScale = 1 + math.clamp(loudness / (BEAT_SENSITIVITY*1.2), 0, 0.45)
+	local newScale = baseScale * loudScale
+
+	-- If logo is a Part, scale using Size; if Model, scale via PrimaryPart
+	if logoModel:IsA("Model") and logoModel.PrimaryPart then
+		local p = logoModel.PrimaryPart
+		p.Size = p.Size:Lerp(Vector3.new(6,6,1) * newScale, 0.12)
+	else
+		-- if Part
+		if logoModel:IsA("BasePart") then
+			logoModel.Size = logoModel.Size:Lerp(Vector3.new(6,6,1) * newScale, 0.12)
+		end
+	end
+
+	-- Move glow position and adjust transparency (lower transparency => brighter)
+	if glow and glow:IsA("BasePart") then
+		glow.CFrame = glow.CFrame:Lerp(CFrame.new(logoPosition), 0.2)
+		local glowTransparency = math.clamp(1 - (loudness/ (BEAT_SENSITIVITY*2)), 0.15, 1)
+		glow.Transparency = glowTransparency
+	end
+
+	-- End condition: time over or sound stopped
+	if elapsed >= INTRO_DURATION then
+		running = false
+	end
+end)
+
+-- Fallback: also stop when music ends (if playing under our control)
+local soundEndConn
+soundEndConn = musicSound.Ended:Connect(function()
+	-- allow short fade
+	task.delay(0.2, function() running = false end)
+end)
+
+-- Wait until running becomes false, then cleanup with fade
+spawn(function()
+	while running do
+		task.wait(0.1)
+	end
+
+	-- brief fade out camera movement and visuals
+	local fadeT = 0.8
+	local fadeStart = tick()
+	while tick() - fadeStart < fadeT do
+		local alpha = (tick() - fadeStart) / fadeT
+		-- smoothly move camera back to original with Lerp
+		cam.CFrame = cam.CFrame:Lerp(originalCameraCFrame, alpha)
+		-- reduce glow
+		if glow and glow:IsA("BasePart") then
+			glow.Transparency = math.clamp(glow.Transparency + alpha*0.8, 0, 1)
+		end
+		task.wait()
+	end
+
+	-- restore camera
+	cam.CameraType = originalCameraType
+	cam.CFrame = originalCameraCFrame
+
+	-- cleanup GUI and temporary objects (but don't destroy user-provided IntroLogo)
+	if gui and gui.Parent then
+		gui:Destroy()
+	end
+	if glow and glow.Parent == Workspace then
+		pcall(function() glow:Destroy() end)
+	end
+
+	-- disconnect connections
+	if heartbeatConn then heartbeatConn:Disconnect() end
+	if soundEndConn then soundEndConn:Disconnect() end
+	if connections.skipConn then connections.skipConn:Disconnect() end
+
+	-- stop fallback sound if we created it
+	if musicSound and musicSound.Name == "IntroFallbackSound" then
+		pcall(function() musicSound:Stop(); musicSound:Destroy() end)
+	end
+end)
